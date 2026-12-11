@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""jira-api: a Jira client for coding agents. It only reaches issues in the AER project.
+
+Commands:
+  jira-api issue AER-1234 [AER-1235 ...]   compact view of issues, with the last 5 comments
+  jira-api search '<jql>' [max]            find issues in AER, up to max results (default 50, at most 100)
+  jira-api epic AER-1234                   the issues in an epic
+  jira-api <path> [method] [body]          any allowed REST call, raw JSON out
+
+The body is JSON: inline, @file to read it from a file, or - to read it from stdin.
+
+Examples:
+  jira-api issue AER-1234
+  jira-api search 'text ~ "deposition" AND statusCategory != Done ORDER BY updated DESC' 20
+  jira-api search 'assignee = currentUser() AND status = "In Progress"'
+  jira-api /rest/api/2/issue/AER-1234/comment POST '{"body": "Done."}'
+  jira-api /rest/api/2/issue POST @ticket.json
+
+Tips:
+  In JQL, currentUser() is you. Your accountId, for assigning: jira-api /rest/api/2/myself
+  "more": true means there are more results: narrow the JQL or raise max.
+  issue shows the last 5 comments; the full history is at /rest/api/2/issue/AER-n/changelog.
+  A new issue: {"fields": {"project": {"key": "AER"}, "issuetype": {"name": "Task"},
+    "summary": "...", "description": "...", "assignee": {"accountId": "..."}}}
+
+Allowed REST calls (everything else is refused):
+  GET   /rest/api/{2,3}/issue/AER-n, and /comment, /changelog, /transitions, /editmeta,
+        /remotelink, /watchers or /worklog under it
+  PUT   /rest/api/{2,3}/issue/AER-n, /rest/api/{2,3}/issue/AER-n/assignee
+  POST  /rest/api/{2,3}/issue/AER-n/comment, /rest/api/{2,3}/issue/AER-n/transitions
+  POST  /rest/api/{2,3}/issue (fields.project must be {"key": "AER"})
+  GET   /rest/api/3/search/jql (limited to AER)
+  GET   /rest/agile/1.0/epic/AER-n/issue
+  GET   /rest/api/{2,3}/project/AER, and /versions, /components or /statuses under it
+  GET   /rest/api/{2,3}/field, /issuetype, /myself, /priority, /status
+
+Use API v2 for issues: it gives the description as plain text. An issue outside AER shows up as
+{"hidden": "issue outside AER", "key": ...}: only its key, never its content. People show up by
+first name; in raw output the accountId tells them apart. A refusal exits with 2, an error with 1.
+
+Setup and the token: agentic-skills/jira-api/README.md in aerius/tools.
+"""
+
+import base64
+import http.client
+import json
+import os
+import re
+import sys
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+PROJECT = "AER"
+OWN_KEY = rf"{PROJECT}-[0-9]+"
+ANY_KEY = re.compile(r"[A-Z][A-Z0-9_]*-[0-9]+")
+DEFAULT_URL = "https://aerius.atlassian.net"
+UPSTREAM = "https://raw.githubusercontent.com/aerius/tools/main/agentic-skills/jira-api/jira-api"
+USER_FIELDS_DROPPED = ("emailAddress", "avatarUrls", "timeZone", "locale", "name", "key")
+LINK_FIELDS = ("project", "parent", "inwardIssue", "outwardIssue")
+LIST_FIELDS = "summary,status,assignee,issuetype,priority,updated"
+ISSUE_FIELDS = ("summary,description,status,assignee,reporter,priority,labels,issuetype,parent,"
+                "issuelinks,subtasks,fixVersions,created,updated,comment")
+COMMENTS_SHOWN = 5
+
+ROUTES = [
+    ("GET", rf"/rest/api/[23]/issue/{OWN_KEY}(/(comment|changelog|transitions|editmeta|remotelink|watchers|worklog))?"),
+    ("PUT", rf"/rest/api/[23]/issue/{OWN_KEY}(/assignee)?"),
+    ("POST", rf"/rest/api/[23]/issue/{OWN_KEY}/(comment|transitions)"),
+    ("POST", r"/rest/api/[23]/issue"),
+    ("GET", r"/rest/api/3/search/jql"),
+    ("GET", rf"/rest/agile/1\.0/epic/{OWN_KEY}/issue"),
+    ("GET", rf"/rest/api/[23]/project/{PROJECT}(/(versions|components|statuses))?"),
+    ("GET", r"/rest/api/[23]/(field|issuetype|myself|priority|status)"),
+]
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
+def fail(message):
+    print(f"jira-api: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def refuse(reason):
+    print(f"jira-api: refused: {reason}. Only {PROJECT} issues are reachable.", file=sys.stderr)
+    sys.exit(2)
+
+
+def is_other_key(value):
+    return isinstance(value, str) and bool(ANY_KEY.fullmatch(value)) and not re.fullmatch(OWN_KEY, value)
+
+
+def start_update_check():
+    found = {}
+
+    def check():
+        try:
+            with urllib.request.urlopen(UPSTREAM, timeout=5) as response:
+                latest = response.read()
+            found["differs"] = latest.replace(b"\r\n", b"\n") != Path(__file__).read_bytes().replace(b"\r\n", b"\n")
+        except urllib.error.HTTPError as error:
+            found["error"] = error.code
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+
+    thread = threading.Thread(target=check, daemon=True)
+    thread.start()
+    return thread, found
+
+
+def report_update(thread, found):
+    thread.join(timeout=0.5)
+    if found.get("differs"):
+        print("jira-api: this script differs from the latest version on aerius/tools main. Tell the user it "
+              "wants an update: git pull in their tools clone. If they changed it on purpose, they can "
+              "ignore this.", file=sys.stderr)
+    elif "error" in found:
+        print(f"jira-api: could not check for a newer version on aerius/tools main (HTTP {found['error']})",
+              file=sys.stderr)
+
+
+def read_config():
+    for name in ("JIRA_EMAIL", "JIRA_API_TOKEN"):
+        if not os.environ.get(name):
+            fail(f"{name} is not set in the environment (see the README)")
+    url = (os.environ.get("JIRA_URL") or DEFAULT_URL).rstrip("/")
+    if not url.startswith("https://"):
+        fail("JIRA_URL must start with https://")
+    return {"url": url, "email": os.environ["JIRA_EMAIL"], "token": os.environ["JIRA_API_TOKEN"]}
+
+
+def check_route(method, path):
+    if not any(method == m and re.fullmatch(p, path) for m, p in ROUTES):
+        refuse(f"{method} {path} is not on the allowlist")
+
+
+def check_body(method, path, body):
+    def walk(node):
+        if isinstance(node, dict):
+            key = node.get("key")
+            if isinstance(key, str) and is_other_key(key.upper()):
+                refuse(f"the body refers to {key}")
+            for name, value in node.items():
+                if name in LINK_FIELDS and isinstance(value, dict) and "key" not in value:
+                    refuse(f"{name} must be given by key")
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    if not isinstance(body, dict):
+        refuse("the body must be a JSON object")
+    walk(body)
+    if method == "POST" and re.fullmatch(r"/rest/api/[23]/issue", path):
+        fields = body.get("fields")
+        if not isinstance(fields, dict) or fields.get("project") != {"key": PROJECT}:
+            refuse(f'new issues must set fields.project to {{"key": "{PROJECT}"}}')
+
+
+def scope_jql(jql):
+    depth, quote, escaped, split = 0, None, False, len(jql)
+    for index, char in enumerate(jql):
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif quote:
+            quote = None if char == quote else quote
+        elif char in "\"'":
+            quote = char
+        elif char in "()":
+            depth += 1 if char == "(" else -1
+            if depth < 0:
+                break
+        elif depth == 0 and not jql[index - 1:index].isalnum() and re.match(r"order\s+by\b", jql[index:], re.I):
+            split = index
+    if depth or quote:
+        refuse("the JQL has unbalanced parentheses or quotes")
+    where, order_by = jql[:split].strip(), jql[split:].strip()
+    scoped = f"project = {PROJECT}" + (f" AND ({where})" if where else "")
+    return f"{scoped} {order_by}".strip()
+
+
+def scope_query(path, query):
+    if path != "/rest/api/3/search/jql":
+        return query
+    params = [(k, v) for k, v in urllib.parse.parse_qsl(query, keep_blank_values=True) if k != "jql"]
+    jql = dict(urllib.parse.parse_qsl(query)).get("jql", "")
+    return urllib.parse.urlencode([("jql", scope_jql(jql))] + params)
+
+
+def first_name(name):
+    words = name.split()
+    first = words[0] if words else name
+    at = first.find("@", 1)
+    return first[:at].split(".")[0] if at > 0 else first
+
+
+def scrub(node):
+    if isinstance(node, dict):
+        if is_other_key(node.get("key")):
+            return {"hidden": f"issue outside {PROJECT}", "key": node["key"]}
+        node = dict(node)
+        if "accountId" in node:
+            for field in USER_FIELDS_DROPPED:
+                node.pop(field, None)
+            if isinstance(node.get("displayName"), str):
+                node["displayName"] = first_name(node["displayName"])
+        if "tmpFromAccountId" in node or "tmpToAccountId" in node or node.get("field") in ("assignee", "reporter"):
+            for field in ("fromString", "toString"):
+                if isinstance(node.get(field), str):
+                    node[field] = first_name(node[field])
+        if node.get("type") == "mention" and isinstance(node.get("attrs"), dict):
+            attrs = dict(node["attrs"])
+            if isinstance(attrs.get("text"), str):
+                attrs["text"] = first_name(attrs["text"])
+            node["attrs"] = attrs
+        return {k: scrub(v) for k, v in node.items()}
+    if isinstance(node, list):
+        return [scrub(v) for v in node]
+    return node
+
+
+def decode(raw):
+    text = raw.decode("utf-8", errors="replace")
+    return json.loads(text) if text.strip() else None
+
+
+def send(config, method, path, query="", data=None):
+    auth = base64.b64encode(f"{config['email']}:{config['token']}".encode()).decode()
+    request = urllib.request.Request(config["url"] + path + (f"?{query}" if query else ""), data=data,
+                                     method=method, headers={
+                                         "Authorization": f"Basic {auth}",
+                                         "Accept": "application/json",
+                                         "Content-Type": "application/json",
+                                     })
+    try:
+        with OPENER.open(request, timeout=30) as response:
+            return response.read()
+    except urllib.error.HTTPError as error:
+        try:
+            details = decode(error.read())
+        except (ValueError, OSError):
+            details = None
+        if details is not None:
+            print(json.dumps(scrub(details), ensure_ascii=False))
+        hint = " (is the token right and not expired?)" if error.code == 401 else ""
+        fail(f"Jira answered HTTP {error.code}{hint}")
+    except http.client.InvalidURL:
+        fail("the path or query has a space or control character; URL-encode it")
+    except (OSError, http.client.HTTPException) as error:
+        fail(f"cannot reach Jira: {getattr(error, 'reason', error)}")
+
+
+def check_not_moved(config, method, path):
+    match = re.fullmatch(rf"/rest/api/[23]/issue/({OWN_KEY})(/.+)?", path)
+    if match and (match.group(2) or method != "GET"):
+        current = decode(send(config, "GET", f"/rest/api/2/issue/{match.group(1)}", "fields=project"))
+        if not re.fullmatch(OWN_KEY, current.get("key", "")):
+            refuse(f"{match.group(1)} has moved to another project")
+
+
+def call(method, target, body_text=None):
+    if not target.startswith("/"):
+        fail("a path must start with /")
+    path, _, query = target.partition("?")
+    check_route(method, path)
+    data = None
+    if body_text is not None:
+        try:
+            body = json.loads(body_text)
+        except ValueError:
+            fail("the body must be JSON")
+        check_body(method, path, body)
+        data = body_text.encode("utf-8")
+
+    config = read_config()
+    check_not_moved(config, method, path)
+    raw = send(config, method, path, scope_query(path, query), data)
+    try:
+        result = decode(raw)
+    except ValueError:
+        fail("the response is not JSON, so it is not shown")
+    return None if result is None else scrub(result)
+
+
+def show(data, pretty=True):
+    if data is None:
+        return
+    if pretty and isinstance(data, dict) and isinstance(data.get("issues"), list):
+        head = json.dumps({k: v for k, v in data.items() if k != "issues"}, ensure_ascii=False)[:-1]
+        rows = ",\n  ".join(json.dumps(issue, ensure_ascii=False) for issue in data["issues"])
+        print(f'{head}, "issues": [\n  {rows}\n]}}')
+    else:
+        print(json.dumps(data, ensure_ascii=False, indent=2 if pretty else None))
+
+
+def name_of(item):
+    return item.get("name") if item else None
+
+
+def person(user):
+    return user.get("displayName") if user else None
+
+
+def without_empty(record):
+    return {k: v for k, v in record.items() if v not in (None, "", [])}
+
+
+def brief(issue):
+    if "hidden" in issue:
+        return issue
+    fields = issue.get("fields", {})
+    return without_empty({
+        "key": issue.get("key"),
+        "type": name_of(fields.get("issuetype")),
+        "summary": fields.get("summary"),
+        "status": name_of(fields.get("status")),
+        "assignee": person(fields.get("assignee")),
+        "priority": name_of(fields.get("priority")),
+        "updated": (fields.get("updated") or "")[:10],
+    })
+
+
+def link(entry):
+    outward = "outwardIssue" in entry
+    other = entry.get("outwardIssue") if outward else entry.get("inwardIssue")
+    relation = entry.get("type", {}).get("outward" if outward else "inward")
+    return {"relation": relation, **brief(other or {})}
+
+
+def full(issue):
+    fields = issue.get("fields", {})
+    comment = fields.get("comment") or {}
+    comments = comment.get("comments", [])
+    record = brief(issue)
+    record.update(without_empty({
+        "reporter": person(fields.get("reporter")),
+        "labels": fields.get("labels"),
+        "fix_versions": [name_of(v) for v in fields.get("fixVersions") or []],
+        "created": (fields.get("created") or "")[:10],
+        "parent": brief(fields["parent"]) if fields.get("parent") else None,
+        "description": fields.get("description"),
+        "links": [link(entry) for entry in fields.get("issuelinks") or []],
+        "subtasks": [brief(sub) for sub in fields.get("subtasks") or []],
+        "comment_count": comment.get("total", len(comments)),
+        "comments": [{"author": person(c.get("author")), "created": c.get("created"), "body": c.get("body")}
+                     for c in comments[-COMMENTS_SHOWN:]],
+    }))
+    return record
+
+
+def listing(issues, more):
+    return {"count": len(issues), "more": more, "issues": [brief(issue) for issue in issues]}
+
+
+def read_body(argument):
+    if argument == "-":
+        return sys.stdin.read()
+    if argument.startswith("@"):
+        path = Path(argument[1:])
+        if not path.is_file():
+            fail(f"no such body file: {path}")
+        return path.read_text(encoding="utf-8-sig")
+    return argument
+
+
+def run_issue(keys):
+    issues = [full(call("GET", f"/rest/api/2/issue/{key}?fields={ISSUE_FIELDS}")) for key in keys]
+    show(issues[0] if len(issues) == 1 else issues)
+
+
+def run_search(jql, maximum):
+    query = urllib.parse.urlencode({"jql": jql, "fields": LIST_FIELDS, "maxResults": maximum})
+    result = call("GET", f"/rest/api/3/search/jql?{query}")
+    show(listing(result.get("issues", []), not result.get("isLast", True)))
+
+
+def run_epic(key):
+    result = call("GET", f"/rest/agile/1.0/epic/{key}/issue?maxResults=100&fields={LIST_FIELDS}")
+    issues = result.get("issues", [])
+    show(listing(issues, result.get("total", 0) > len(issues)))
+
+
+def run_raw(target, method="GET", body=None):
+    show(call(method.upper(), target, None if body is None else read_body(body)), pretty=False)
+
+
+def parse_maximum(text):
+    if not text.isdigit() or not 1 <= int(text) <= 100:
+        fail("max must be a number from 1 to 100")
+    return int(text)
+
+
+def main(argv):
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+    args = argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return
+    update_check = start_update_check()
+    command, rest = args[0], args[1:]
+    try:
+        if command == "issue" and rest:
+            run_issue(rest)
+        elif command == "search" and len(rest) in (1, 2):
+            run_search(rest[0], parse_maximum(rest[1]) if len(rest) == 2 else 50)
+        elif command == "epic" and len(rest) == 1:
+            run_epic(rest[0])
+        elif command.startswith("/") and len(rest) <= 2:
+            run_raw(command, *rest)
+        else:
+            fail("unknown command or wrong number of arguments; run jira-api --help")
+    finally:
+        report_update(*update_check)
+
+
+if __name__ == "__main__":
+    main(sys.argv)
